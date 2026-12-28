@@ -61,7 +61,8 @@ async function fetchSingboxVersions() {
         const resp = await fetch('https://api.github.com/repos/SagerNet/sing-box/releases?per_page=30', { headers: { 'User-Agent': 'KUI-Worker', 'Accept': 'application/vnd.github+json' } });
         if (!resp.ok) throw new Error(`GitHub API HTTP ${resp.status}`);
         const releases = await resp.json();
-        const versions = releases.map(r => String(r.tag_name || '').replace(/^v/, '')).filter(v => /^[0-9][0-9A-Za-z._-]*$/.test(v));
+        // 只取稳定版（排除 prerelease/draft），latest 通道默认跟进第一个
+        const versions = releases.filter(r => !r.prerelease && !r.draft).map(r => String(r.tag_name || '').replace(/^v/, '')).filter(v => /^[0-9][0-9A-Za-z._-]*$/.test(v));
         if (!versions.length) throw new Error('no releases parsed');
         coreVersionsCache.versions = versions;
         coreVersionsCache.fetchedAt = Date.now();
@@ -1086,15 +1087,33 @@ export async function onRequest(context) {
         const component = new URL(request.url).searchParams.get('component') || 'agent';
         const server = await db.prepare('SELECT agent_token FROM servers WHERE ip = ?').bind(ip).first();
         if (!server?.agent_token) return new Response('Agent token unavailable', { status: 503 });
-        // 内核版本清单：不下发二进制，只下发「版本 + 各构建 SHA256」，
-        // Agent 收到后自行从 GitHub release 下载并校验，节省 CF 流量
+        // 内核版本清单：不下发二进制，只下发「版本 + 各构建 SHA256（可选）」，
+        // Agent 收到后自行从 GitHub release 下载并校验，节省 CF 流量。
+        // 管理员锁定版本时跟随锁定；未锁定时跟随最新稳定版
         if (component === 'core-manifest') {
-            const release = await resolveCoreRelease(db);
+            const pinnedRelease = await resolveCoreRelease(db);
+            const pinned = pinnedRelease !== DEFAULT_CORE_RELEASE ? pinnedRelease : null;
+            let latest = null;
+            try { latest = (await fetchSingboxVersions()).versions[0] || null; } catch (e) {}
+            const release = { version: (pinned && pinned.version) || latest || DEFAULT_CORE_RELEASE.version, files: (pinned && pinned.files) || {} };
             const body = JSON.stringify(release);
             const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(body));
             const sha256 = Array.from(new Uint8Array(digest)).map(byte => byte.toString(16).padStart(2, '0')).join('');
             const mac = await hmacHex(server.agent_token, `v1\ncore\n${sha256}\n`);
             return new Response(body, { headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'X-Core-SHA256': sha256, 'X-Core-MAC': mac, 'X-Core-Version': release.version } });
+        }
+        // 安装脚本用：pinned 优先，其次最新稳定版，附回退默认版本与锁定版的 SHA256
+        if (component === 'core-latest') {
+            const pinnedRelease = await resolveCoreRelease(db);
+            const pinned = pinnedRelease !== DEFAULT_CORE_RELEASE ? pinnedRelease : null;
+            let latest = null;
+            try { latest = (await fetchSingboxVersions()).versions[0] || null; } catch (e) {}
+            const release = { pinned: pinned ? pinned.version : null, latest, fallback: DEFAULT_CORE_RELEASE.version, files: pinned ? pinned.files : {} };
+            const body = JSON.stringify(release);
+            const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(body));
+            const sha256 = Array.from(new Uint8Array(digest)).map(byte => byte.toString(16).padStart(2, '0')).join('');
+            const mac = await hmacHex(server.agent_token, `v1\ncore-latest\n${sha256}\n`);
+            return new Response(body, { headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'X-Core-SHA256': sha256, 'X-Core-MAC': mac } });
         }
         if (!env.ASSETS) return Response.json({ error: 'ASSETS binding is unavailable' }, { status: 503 });
         const assets = { agent: '/vps/agent.py', 'realtime-client': '/vps/realtime_client.py', 'proxy-manager': '/vps/lite_manager.py', 'proxy-server': '/vps/proxy_server.py', 'proxy-installer': '/vps/residential-proxy.sh', 'full-installer': '/vps/kui.sh', 'mgmt': '/vps/kui-mgmt.sh' };

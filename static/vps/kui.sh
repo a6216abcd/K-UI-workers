@@ -112,6 +112,130 @@ download_singbox() {
     rm -rf sing-box.tar.gz "sing-box-${SB_VER}-${SB_SUFFIX}"
 }
 
+# ---------- 内核兼容性探针 ----------
+# 覆盖 KUI 8 合 1 全部入站类型 + wireguard endpoint + clash api，
+# 密钥由候选二进制自己 generate（零硬编码），全部监听 127.0.0.1 高位端口
+build_probe_config() {
+    candidate="$1"; out="$2"
+    WORK_DIR=$(mktemp -d /tmp/kui-core-probe.XXXXXX)
+    openssl req -x509 -newkey rsa:2048 -keyout "$WORK_DIR/key.pem" -out "$WORK_DIR/cert.pem" -days 2 -nodes -subj "/CN=probe" >/dev/null 2>&1 || return 1
+    R=$("$candidate" generate reality-keypair) || return 1
+    W=$("$candidate" generate wg-keypair) || return 1
+    RP=$(printf '%s\n' "$R" | awk '/PrivateKey:/ {print $2}')
+    RPUB=$(printf '%s\n' "$R" | awk '/PublicKey:/ {print $2}')
+    WP=$(printf '%s\n' "$W" | awk '/PrivateKey:/ {print $2}')
+    WPUB=$(printf '%s\n' "$W" | awk '/PublicKey:/ {print $2}')
+    [ -n "$RP" ] && [ -n "$RPUB" ] && [ -n "$WP" ] && [ -n "$WPUB" ] || return 1
+    REALITY_PRIV="$RP" WG_PRIV="$WP" CERT="$WORK_DIR/cert.pem" KEY="$WORK_DIR/key.pem" PROBE_OUT="$out" python3 <<'PYEOF'
+import json, os
+def tls(): return {"enabled": True, "certificate_path": os.environ["CERT"], "key_path": os.environ["KEY"]}
+UUID = "b831381d-6324-4d53-ad4f-8cda48b30811"
+cfg = {
+ "log": {"level": "warn"},
+ "inbounds": [
+  {"type": "vless", "tag": "p1", "listen": "127.0.0.1", "listen_port": 19191,
+   "users": [{"name": "u", "uuid": UUID, "flow": "xtls-rprx-vision"}],
+   "tls": {"enabled": True, "server_name": "addons.mozilla.org",
+           "reality": {"enabled": True, "handshake": {"server": "addons.mozilla.org", "server_port": 443},
+                       "private_key": os.environ["REALITY_PRIV"], "short_id": ["0123abcd"]}}},
+  {"type": "hysteria2", "tag": "p2", "listen": "127.0.0.1", "listen_port": 19192,
+   "users": [{"name": "u", "password": "probe"}], "tls": tls()},
+  {"type": "tuic", "tag": "p3", "listen": "127.0.0.1", "listen_port": 19193,
+   "users": [{"name": "u", "uuid": UUID, "password": "probe"}], "tls": tls()},
+  {"type": "trojan", "tag": "p4", "listen": "127.0.0.1", "listen_port": 19194,
+   "users": [{"name": "u", "password": "probe"}], "tls": tls()},
+  {"type": "anytls", "tag": "p5", "listen": "127.0.0.1", "listen_port": 19195,
+   "users": [{"name": "u", "password": "probe"}], "tls": tls()},
+  {"type": "naive", "tag": "p6", "listen": "127.0.0.1", "listen_port": 19196,
+   "users": [{"username": "u", "password": "probe"}], "tls": tls()},
+  {"type": "vmess", "tag": "p7", "listen": "127.0.0.1", "listen_port": 19197,
+   "users": [{"name": "u", "uuid": UUID, "alterId": 0}]},
+  {"type": "shadowsocks", "tag": "p8", "listen": "127.0.0.1", "listen_port": 19198,
+   "method": "aes-128-gcm", "password": "probe-pass-1234"},
+ ],
+ "endpoints": [
+  {"type": "wireguard", "tag": "wg", "address": ["172.19.0.1/30"],
+   "private_key": os.environ["WG_PRIV"],
+   "peers": [{"address": "127.0.0.1", "port": 19199, "public_key": os.environ["WG_PRIV"], "allowed_ips": ["172.19.0.2/32"]}]},
+ ],
+ "outbounds": [{"type": "direct", "tag": "direct"}],
+ "experimental": {"clash_api": {"external_controller": "127.0.0.1:19190"},
+                  "cache_file": {"enabled": False}},
+}
+json.dump(cfg, open(os.environ["PROBE_OUT"], "w"))
+PYEOF
+}
+
+# 尝试安装指定版本内核：下载 → （可选 SHA256 / 自报版本比对）→ 探针配置
+# check → 独立实例冒烟（起活 + clash api 响应）→ 落盘。失败返回非 0
+try_install_core() {
+    ver="$1"; dest_dir="$2"; files_json="$3"
+    ARCH=$(uname -m)
+    case "$ARCH" in x86_64) SB_ARCH="amd64" ;; aarch64) SB_ARCH="arm64" ;; *) return 1 ;; esac
+    SB_SUFFIX="linux-${SB_ARCH}-glibc"
+    [ "$OS" = "alpine" ] && SB_SUFFIX="linux-${SB_ARCH}-musl"
+    WORK_DIR=$(mktemp -d /tmp/kui-core-install.XXXXXX)
+    URL="https://github.com/SagerNet/sing-box/releases/download/v${ver}/sing-box-${ver}-${SB_SUFFIX}.tar.gz"
+    curl -fL --retry 2 --max-time 300 -A "$CURL_USER_AGENT" -o "$WORK_DIR/core.tgz" "$URL" || { rm -rf "$WORK_DIR"; return 1; }
+    EXPECTED_SHA=$(printf '%s' "$files_json" | python3 -c 'import json,sys;print(json.loads(sys.stdin.read()).get(sys.argv[1]) or "")' "$SB_SUFFIX" 2>/dev/null || true)
+    if [ -n "$EXPECTED_SHA" ]; then
+        ACTUAL_SHA=$(sha256sum "$WORK_DIR/core.tgz" | awk '{print $1}')
+        [ "$ACTUAL_SHA" = "$EXPECTED_SHA" ] || { rm -rf "$WORK_DIR"; return 1; }
+    fi
+    tar -xzf "$WORK_DIR/core.tgz" -C "$WORK_DIR"
+    CAND=$(find "$WORK_DIR" -name sing-box -type f | head -n 1)
+    [ -n "$CAND" ] || { rm -rf "$WORK_DIR"; return 1; }
+    chmod +x "$CAND"
+    "$CAND" version >/dev/null 2>&1 || { rm -rf "$WORK_DIR"; return 1; }
+    "$CAND" version 2>/dev/null | grep -q "v\?${ver} " || "$CAND" version 2>/dev/null | grep -q " ${ver}\$" || { rm -rf "$WORK_DIR"; return 1; }
+    PROBE="$WORK_DIR/probe.json"
+    build_probe_config "$CAND" "$PROBE" || { rm -rf "$WORK_DIR"; return 1; }
+    "$CAND" check -c "$PROBE" >/dev/null 2>&1 || { rm -rf "$WORK_DIR"; return 1; }
+    ( "$CAND" run -c "$PROBE" >/dev/null 2>&1 & echo $! > "$WORK_DIR/pid" )
+    sleep 3
+    API_ALIVE=0
+    curl -s -o /dev/null --max-time 3 "http://127.0.0.1:19190/version" && API_ALIVE=1
+    kill "$(cat "$WORK_DIR/pid" 2>/dev/null)" >/dev/null 2>&1 || true
+    sleep 1
+    [ "$API_ALIVE" = 1 ] || { rm -rf "$WORK_DIR"; return 1; }
+    mkdir -p "$dest_dir"
+    mv "$CAND" "$dest_dir/sing-box"
+    chmod +x "$dest_dir/sing-box"
+    rm -rf "$WORK_DIR"
+    echo "✅ sing-box ${ver} 已通过兼容性预检（探针 8 入站 + wireguard + clash api）"
+    return 0
+}
+
+# 安装内核主入口：面板 pinned/latest 优先（带兼容性预检），
+# 失败回退已知可用默认版本（官方 SHA256）
+install_singbox_core() {
+    dest_dir="$1"
+    TMP_DIR=$(mktemp -d /tmp/kui-core-meta.XXXXXX)
+    TARGET=""; FILES_JSON="{}"
+    if curl -fsSL --retry 2 --max-time 30 -A "$CURL_USER_AGENT" -D "$TMP_DIR/hdr" -H "Authorization: ${TOKEN}" \
+        "${API_URL}/api/agent_update?ip=${VPS_IP}&component=core-latest" -o "$TMP_DIR/body" 2>/dev/null; then
+        SHA=$(tr -d '\r' < "$TMP_DIR/hdr" | awk '/^[Xx]-[Cc]ore-[Ss][Hh][Aa]256:/ {print tolower($2)}' | tail -n 1)
+        MAC=$(tr -d '\r' < "$TMP_DIR/hdr" | awk '/^[Xx]-[Cc]ore-[Mm][Aa][Cc]:/ {print tolower($2)}' | tail -n 1)
+        ACTUAL_SHA=$(sha256sum "$TMP_DIR/body" 2>/dev/null | awk '{print $1}')
+        EXPECTED_MAC=$(printf 'v1\ncore-latest\n%s\n' "$SHA" | openssl dgst -sha256 -mac HMAC -macopt "key:${TOKEN}" 2>/dev/null | awk '{print tolower($NF)}')
+        if [ -n "$SHA" ] && [ "$SHA" = "$ACTUAL_SHA" ] && [ -n "$MAC" ] && [ "$MAC" = "$EXPECTED_MAC" ]; then
+            TARGET=$(python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));print(d.get("pinned") or d.get("latest") or "")' "$TMP_DIR/body" 2>/dev/null || true)
+            FILES_JSON=$(python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));print(json.dumps(d.get("files") or {}))' "$TMP_DIR/body" 2>/dev/null || echo '{}')
+        fi
+    fi
+    rm -rf "$TMP_DIR"
+    if [ -n "$TARGET" ]; then
+        echo "⚙️ 目标内核版本: ${TARGET}（面板下发），开始兼容性预检..."
+        if try_install_core "$TARGET" "$dest_dir" "$FILES_JSON"; then
+            return 0
+        fi
+        echo "⚠️ ${TARGET} 兼容性预检未通过，回退默认版本..."
+    else
+        echo "⚠️ 未能获取面板内核版本信息，使用默认版本..."
+    fi
+    download_singbox "$dest_dir"
+}
+
 # 拉取 Agent 组件到指定目录
 fetch_component() {
     component="$1"; dest="$2"; temp="${dest}.download"; headers="${dest}.headers"
@@ -186,7 +310,7 @@ if [ "$USER_PHASE" = 1 ]; then
     echo "=========================================="
 
     echo "[1/6] 📦 部署 Sing-box 代理核心（用户目录）..."
-    download_singbox "$KUI_HOME/bin"
+    install_singbox_core "$KUI_HOME/bin"
 
     echo "[2/6] 📂 初始化工作目录与配置..."
     mkdir -p "$KUI_HOME" "$KUI_HOME/sing-box" "$HOME/.config/systemd/user"
@@ -431,7 +555,7 @@ fi
 
 echo "[4/7] ⚙️ 部署 Sing-box 代理核心..."
 rm -f /usr/bin/sing-box
-download_singbox "/usr/bin"
+install_singbox_core "/usr/bin"
 
 echo "[4.5/7] ⚙️ 正在应用网络内核调优（BBR / QUIC / conntrack）..."
 apply_sysctl_tune

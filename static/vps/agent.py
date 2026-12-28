@@ -18,6 +18,7 @@ import threading
 import configparser
 import ipaddress
 import tarfile
+import copy
 try:
     from realtime_client import RealtimeChannel
 except ImportError:
@@ -473,6 +474,89 @@ def get_running_core_version():
     except Exception:
         return ""
 
+def _core_version_cmp(a, b):
+    """语义化版本比较：返回 -1/0/1；解析失败的段按 0 处理"""
+    def parts(v):
+        out = []
+        for seg in re.split(r"[.\-+~]", str(v)):
+            m = re.match(r"^(\d+)", seg)
+            if m: out.append(int(m.group(1)))
+        return out
+    pa, pb = parts(a), parts(b)
+    for i in range(max(len(pa), len(pb))):
+        x = pa[i] if i < len(pa) else 0
+        y = pb[i] if i < len(pb) else 0
+        if x != y: return -1 if x < y else 1
+    return 0
+
+def _smoke_test_core(new_bin, workdir, timeout=20):
+    """端口平移冒烟测试：克隆当前生产配置、所有监听端口 +20000，
+    用新二进制在临时配置上起独立实例，确认进程存活且 clash API 可响应。
+    不触碰生产端口与配置；返回 (ok, detail)。"""
+    if not os.path.exists(SINGBOX_CONF_PATH):
+        return (True, "")
+    try:
+        with open(SINGBOX_CONF_PATH, "r") as f: base = json.load(f)
+    except Exception as error:
+        return (True, f"config unreadable ({error}); skipped")
+    SHIFT = 20000
+    def _shift(p):
+        try: p = int(p)
+        except (TypeError, ValueError): return p
+        return p + SHIFT if p + SHIFT <= 65535 else p - 20000
+    probe = copy.deepcopy(base)
+    for inbound in probe.get("inbounds") or []:
+        if isinstance(inbound, dict) and "listen_port" in inbound:
+            inbound["listen_port"] = _shift(inbound["listen_port"])
+    api_hostport = api_secret = None
+    experimental = probe.get("experimental")
+    if isinstance(experimental, dict):
+        clash = experimental.get("clash_api")
+        if isinstance(clash, dict):
+            controller = clash.get("external_controller")
+            if isinstance(controller, str) and ":" in controller:
+                host, port = controller.rsplit(":", 1)
+                new_port = _shift(port)
+                clash["external_controller"] = f"{host}:{new_port}"
+                api_hostport = f"{host}:{new_port}"
+                api_secret = clash.get("secret") or ""
+        if isinstance(experimental.get("cache_file"), dict):
+            experimental["cache_file"]["enabled"] = False
+    try:
+        probe_path = os.path.join(workdir, "probe-config.json")
+        with open(probe_path, "w") as f: json.dump(probe, f)
+        proc = subprocess.Popen([new_bin, "run", "-c", probe_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception as error:
+        return (False, f"failed to launch staged core: {error}")
+    alive = False; api_ok = not api_hostport
+    deadline = time.time() + timeout
+    headers = {"Authorization": f"Bearer {api_secret}"} if api_secret else {}
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            return (False, f"staged core exited early (code {proc.returncode}) on port-shifted config")
+        try:
+            request = urllib.request.Request(f"http://{api_hostport}/version", headers=headers)
+            with urllib.request.urlopen(request, timeout=3) as response:
+                if response.status == 200:
+                    alive = True; api_ok = True; break
+        except urllib.error.HTTPError as error:
+            if error.code < 500:
+                alive = True; api_ok = True; break
+        except Exception:
+            pass
+        time.sleep(0.5)
+    try:
+        proc.terminate()
+        try: proc.wait(timeout=3)
+        except Exception: proc.kill(); proc.wait(timeout=3)
+    except Exception:
+        pass
+    if proc.poll() is None or (not alive and time.time() >= deadline):
+        return (False, "staged core failed to boot and serve clash API within timeout")
+    if not api_ok:
+        return (False, "clash API did not respond before timeout")
+    return (True, "")
+
 def update_core(force=False):
     """返回 (status, info)：status ∈ {"up-to-date", "updated", "failed"}"""
     release = fetch_core_manifest()
@@ -483,6 +567,9 @@ def update_core(force=False):
     expected_sha = str((release.get("files") or {}).get(suffix) or "").lower()
     strict_hash = bool(re.fullmatch(r"[0-9a-f]{64}", expected_sha))
     current = get_installed_core_version() or get_running_core_version()
+    # 防降级：清单版本低于已装版本时跳过（latest 通道缓存回退等场景）
+    if current and _core_version_cmp(version, current) < 0 and not force:
+        return ("up-to-date", f"manifest {version} older than installed {current}; skipped")
     if current == version and not force and os.path.exists(CORE_BINARY):
         if not os.path.exists(CORE_VERSION_FILE):
             try:
@@ -518,6 +605,11 @@ def update_core(force=False):
             checked = subprocess.run([new_bin, "check", "-c", SINGBOX_CONF_PATH], capture_output=True, text=True, timeout=30)
             if checked.returncode != 0:
                 raise RuntimeError(f"new core rejected current config: {checked.stderr.strip()[-300:]}")
+        # 端口平移冒烟：新二进制在克隆配置上真跑一遍，验证运行时 + clash API
+        # （计费统计依赖该 API；仅靠 check 拦不住接口级破坏性变更）
+        smoke_ok, smoke_detail = _smoke_test_core(new_bin, workdir)
+        if not smoke_ok:
+            raise RuntimeError(f"core smoke test failed: {smoke_detail}")
         backup = CORE_BINARY + ".last-good"
         if os.path.exists(CORE_BINARY): shutil.copy2(CORE_BINARY, backup)
         staged = CORE_BINARY + ".new"
