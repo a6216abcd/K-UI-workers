@@ -23,6 +23,55 @@ async function sessionToken() { const bytes = crypto.getRandomValues(new Uint8Ar
 
 function updateManifest(component, sha, length) { return `v1\n${component}\n${sha}\n${length}\n`; }
 
+// ==============================================
+// sing-box 内核版本清单（在线升级用）
+// 默认与 kui.sh 安装版本一致；管理员可通过 POST /api/core_release 覆盖
+// （body: {"version":"x.y.z","files":{"linux-amd64-glibc":"<sha256>",...}}，
+//  覆盖后 Agent 每小时巡检自动升级，下载源为 GitHub 官方 release）
+// ==============================================
+const DEFAULT_CORE_RELEASE = {
+    version: '1.13.14',
+    files: {
+        'linux-amd64-glibc': 'aae9172317c61760aae3dafcde889b2e51b7ea590c40d2b3c7ccdeae14b361b6',
+        'linux-amd64-musl': 'd5b46de6498427bccfeb87dbafcde4dbefdfe35680020d07d286ad915f0bfb34',
+        'linux-arm64-glibc': '08d37b2bf12145ec44307333490cecca4c917df054cd8e27a210f8d9cdbe0fd9',
+        'linux-arm64-musl': 'edec18488af35a93cf8b362063146fdd7b557ef9862710ee77a1f4adb5c70118'
+    }
+};
+
+async function resolveCoreRelease(db) {
+    try {
+        const row = await db.prepare("SELECT val FROM sys_config WHERE key = 'core_release'").first();
+        if (row?.val) {
+            const parsed = JSON.parse(row.val);
+            if (parsed && typeof parsed.version === 'string' && parsed.version && parsed.files && Object.keys(parsed.files).length > 0) return parsed;
+        }
+    } catch (e) {}
+    return DEFAULT_CORE_RELEASE;
+}
+
+// 可选版本列表（参考 3x-ui getXrayVersion）：拉 GitHub 全部 release，
+// 带 TTL 缓存；请求失败时回退旧缓存，避免 UI 空白
+const CORE_VERSIONS_CACHE_TTL = 10 * 60 * 1000;
+const coreVersionsCache = { versions: null, fetchedAt: 0 };
+
+async function fetchSingboxVersions() {
+    if (coreVersionsCache.versions && Date.now() - coreVersionsCache.fetchedAt <= CORE_VERSIONS_CACHE_TTL) return { versions: coreVersionsCache.versions, stale: false };
+    try {
+        const resp = await fetch('https://api.github.com/repos/SagerNet/sing-box/releases?per_page=30', { headers: { 'User-Agent': 'KUI-Worker', 'Accept': 'application/vnd.github+json' } });
+        if (!resp.ok) throw new Error(`GitHub API HTTP ${resp.status}`);
+        const releases = await resp.json();
+        const versions = releases.map(r => String(r.tag_name || '').replace(/^v/, '')).filter(v => /^[0-9][0-9A-Za-z._-]*$/.test(v));
+        if (!versions.length) throw new Error('no releases parsed');
+        coreVersionsCache.versions = versions;
+        coreVersionsCache.fetchedAt = Date.now();
+        return { versions, stale: false };
+    } catch (error) {
+        if (coreVersionsCache.versions) return { versions: coreVersionsCache.versions, stale: true };
+        throw error;
+    }
+}
+
 async function protectedSubscriptionResponse(request) {
     // Serve the exact ordinary site landing page instead of any subscription
     // profile, error, redirect, or endpoint-specific marker.
@@ -1034,9 +1083,21 @@ export async function onRequest(context) {
     if (action === "agent_update" && method === "GET") {
         const ip = new URL(request.url).searchParams.get('ip');
         if (!(await verifyAgent(request.headers.get('Authorization'), ip, db, env))) return new Response('Unauthorized', { status: 401 });
-        if (!env.ASSETS) return Response.json({ error: 'ASSETS binding is unavailable' }, { status: 503 });
         const component = new URL(request.url).searchParams.get('component') || 'agent';
-        const assets = { agent: '/vps/agent.py', 'realtime-client': '/vps/realtime_client.py', 'proxy-manager': '/vps/lite_manager.py', 'proxy-server': '/vps/proxy_server.py', 'proxy-installer': '/vps/residential-proxy.sh', 'full-installer': '/vps/kui.sh' };
+        const server = await db.prepare('SELECT agent_token FROM servers WHERE ip = ?').bind(ip).first();
+        if (!server?.agent_token) return new Response('Agent token unavailable', { status: 503 });
+        // 内核版本清单：不下发二进制，只下发「版本 + 各构建 SHA256」，
+        // Agent 收到后自行从 GitHub release 下载并校验，节省 CF 流量
+        if (component === 'core-manifest') {
+            const release = await resolveCoreRelease(db);
+            const body = JSON.stringify(release);
+            const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(body));
+            const sha256 = Array.from(new Uint8Array(digest)).map(byte => byte.toString(16).padStart(2, '0')).join('');
+            const mac = await hmacHex(server.agent_token, `v1\ncore\n${sha256}\n`);
+            return new Response(body, { headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'X-Core-SHA256': sha256, 'X-Core-MAC': mac, 'X-Core-Version': release.version } });
+        }
+        if (!env.ASSETS) return Response.json({ error: 'ASSETS binding is unavailable' }, { status: 503 });
+        const assets = { agent: '/vps/agent.py', 'realtime-client': '/vps/realtime_client.py', 'proxy-manager': '/vps/lite_manager.py', 'proxy-server': '/vps/proxy_server.py', 'proxy-installer': '/vps/residential-proxy.sh', 'full-installer': '/vps/kui.sh', 'mgmt': '/vps/kui-mgmt.sh' };
         if (!assets[component]) return Response.json({ error: 'Unknown agent component' }, { status: 400 });
         const assetUrl = new URL(assets[component], request.url);
         const asset = await env.ASSETS.fetch(assetUrl);
@@ -1044,12 +1105,51 @@ export async function onRequest(context) {
         const source = await asset.arrayBuffer();
         const digest = await crypto.subtle.digest('SHA-256', source);
         const sha256 = Array.from(new Uint8Array(digest)).map(byte => byte.toString(16).padStart(2, '0')).join('');
-        const server = await db.prepare('SELECT agent_token FROM servers WHERE ip = ?').bind(ip).first();
-        if (!server?.agent_token) return new Response('Agent token unavailable', { status: 503 });
         const manifest = updateManifest(component, sha256, source.byteLength);
         const mac = await hmacHex(server.agent_token, manifest);
-        const contentType = component.endsWith('installer') ? 'text/x-shellscript; charset=utf-8' : 'text/x-python; charset=utf-8';
+        const contentType = (component.endsWith('installer') || component === 'mgmt') ? 'text/x-shellscript; charset=utf-8' : 'text/x-python; charset=utf-8';
         return new Response(source, { headers: { 'Content-Type': contentType, 'Cache-Control': 'no-store', 'X-Agent-SHA256': sha256, 'X-Agent-Manifest-Version': '1', 'X-Agent-Length': String(source.byteLength), 'X-Agent-MAC': mac, 'X-Proxy-Controller-Mode': env.PROXY_CTRL_URL ? 'external' : 'builtin' } });
+    }
+
+    // 管理端：sing-box 内核版本管理（参考 3x-ui：版本列表 + 自选任意版本）
+    if (action === "core_versions") {
+        if (!(await verifyAuth(request.headers.get("Authorization"), request, db, env, context))) return new Response("Unauthorized", { status: 401 });
+        try {
+            const result = await fetchSingboxVersions();
+            return Response.json({ success: true, versions: result.versions, stale: result.stale });
+        } catch (error) {
+            return Response.json({ error: `Failed to fetch sing-box releases: ${error.message}` }, { status: 502 });
+        }
+    }
+    if (action === "core_release") {
+        if (!(await verifyAuth(request.headers.get("Authorization"), request, db, env, context))) return new Response("Unauthorized", { status: 401 });
+        await ensureDbSchema(db);
+        if (method === 'GET') return Response.json(await resolveCoreRelease(db));
+        if (method === 'DELETE') {
+            await db.prepare("DELETE FROM sys_config WHERE key = 'core_release'").run();
+            return Response.json({ success: true, release: DEFAULT_CORE_RELEASE });
+        }
+        if (method === 'POST') {
+            let body;
+            try { body = await request.json(); } catch (e) { return Response.json({ error: 'Invalid JSON body' }, { status: 400 }); }
+            const version = String(body?.version || '').trim();
+            if (!/^[0-9][0-9A-Za-z._-]{0,31}$/.test(version)) return Response.json({ error: 'Invalid version' }, { status: 400 });
+            // files 可省略：省略时 Agent 从 GitHub release 直接下载，以
+            // 「二进制自报版本 + 配置干跑」校验（3x-ui 同款信任模型）；
+            // 提供 SHA256 则走硬校验路径
+            const release = { version, files: {}, updated_at: Date.now() };
+            const files = body?.files;
+            if (files && typeof files === 'object') {
+                for (const [suffix, sha] of Object.entries(files)) {
+                    if (!/^(linux-(amd64|arm64|386|armv7)-(glibc|musl))$/.test(suffix)) return Response.json({ error: `Invalid build suffix: ${suffix}` }, { status: 400 });
+                    if (!/^[0-9a-fA-F]{64}$/.test(String(sha))) return Response.json({ error: `Invalid SHA256 for ${suffix}` }, { status: 400 });
+                    release.files[suffix] = String(sha).toLowerCase();
+                }
+            }
+            await db.prepare("INSERT OR REPLACE INTO sys_config (key, val, ts) VALUES ('core_release', ?, ?)").bind(JSON.stringify(release), Date.now()).run();
+            return Response.json({ success: true, release });
+        }
+        return new Response('Method Not Allowed', { status: 405 });
     }
 
     // 🌟 Agent 统一探针与管理上报接口 (融入全新的 Reset Day 计算和动态云端测速节点)

@@ -17,6 +17,7 @@ import hmac
 import threading
 import configparser
 import ipaddress
+import tarfile
 try:
     from realtime_client import RealtimeChannel
 except ImportError:
@@ -32,11 +33,17 @@ if sys.stdout.encoding != 'UTF-8':
     try: sys.stdout.reconfigure(encoding='utf-8')
     except Exception: pass
 
-CONF_FILE = "/opt/kui/config.json"
-SINGBOX_CONF_PATH = "/etc/sing-box/config.json"
-WARP_CONF_PATH = "/opt/kui/warp.json"
-WARP_STATE_PATH = "/opt/kui/egress-state.json"
-TRAFFIC_STATE_PATH = "/opt/kui/traffic-state.json"
+CONF_FILE = os.environ.get("KUI_CONF_FILE") or "/opt/kui/config.json"
+_KUI_DIR = os.path.dirname(os.path.abspath(CONF_FILE))
+SINGBOX_CONF_PATH = os.environ.get("KUI_SINGBOX_CONF") or "/etc/sing-box/config.json"
+CORE_BINARY = os.environ.get("KUI_CORE_BINARY") or "/usr/bin/sing-box"
+# 用户级安装模式：由 systemd --user 单元注入 KUI_USER_MODE=1，
+# 服务管理走 systemctl --user，全部文件落在 $HOME 内
+USER_MODE = os.environ.get("KUI_USER_MODE") == "1"
+CORE_VERSION_FILE = os.path.join(_KUI_DIR, ".core-version")
+WARP_CONF_PATH = os.path.join(_KUI_DIR, "warp.json")
+WARP_STATE_PATH = os.path.join(_KUI_DIR, "egress-state.json")
+TRAFFIC_STATE_PATH = os.path.join(_KUI_DIR, "traffic-state.json")
 WGCF_VERSION = "2.2.31"
 WGCF_ASSETS = {
     "x86_64": ("amd64", "69147e1a517c66129edd8ac8cb60484d6c9515178d7b4a2f95e3c925f225572a"),
@@ -145,7 +152,7 @@ def _ensure_wgcf():
     if not asset:
         raise RuntimeError(f"WARP registration is unsupported on {machine}")
     arch, expected = asset
-    target = "/opt/kui/wgcf"
+    target = os.path.join(_KUI_DIR, "wgcf")
     if os.path.exists(target):
         with open(target, "rb") as binary:
             if hashlib.sha256(binary.read()).hexdigest() == expected: return target
@@ -178,7 +185,7 @@ def _load_or_create_warp_profile():
         except Exception:
             pass
     wgcf = _ensure_wgcf()
-    workdir = tempfile.mkdtemp(prefix="kui-warp-", dir="/opt/kui")
+    workdir = tempfile.mkdtemp(prefix="kui-warp-", dir=_KUI_DIR)
     try:
         registered = None
         for attempt in range(5):
@@ -218,7 +225,7 @@ def _load_or_create_warp_profile():
         }
         if not ipv4_address or not ipv6_address:
             raise RuntimeError("WARP registration did not return dual-stack addresses")
-        descriptor, temp_profile = tempfile.mkstemp(prefix="warp.", suffix=".tmp", dir="/opt/kui")
+        descriptor, temp_profile = tempfile.mkstemp(prefix="warp.", suffix=".tmp", dir=_KUI_DIR)
         with os.fdopen(descriptor, "w", encoding="utf-8") as profile_file:
             json.dump(profile, profile_file)
             profile_file.flush()
@@ -240,17 +247,48 @@ def _load_warp_state():
         return {"applied_mode": "native", "applied_revision": 0, "pending_result": None}
 
 def _save_warp_state(mode, revision, pending_result=None):
-    descriptor, temp_path = tempfile.mkstemp(prefix="warp-state.", suffix=".tmp", dir="/opt/kui")
+    descriptor, temp_path = tempfile.mkstemp(prefix="warp-state.", suffix=".tmp", dir=_KUI_DIR)
     with os.fdopen(descriptor, "w", encoding="utf-8") as state_file:
         json.dump({"applied_mode": mode, "applied_revision": int(revision), "pending_result": pending_result}, state_file)
         state_file.flush(); os.fsync(state_file.fileno())
     os.chmod(temp_path, 0o600)
     os.replace(temp_path, WARP_STATE_PATH)
 
-def _singbox_service_healthy():
+def _svc_restart_singbox(timeout=30):
+    if USER_MODE:
+        return subprocess.run(["systemctl", "--user", "restart", "sing-box"], capture_output=True, text=True, timeout=timeout)
     if os.path.exists("/etc/alpine-release"):
-        return subprocess.run(["rc-service", "sing-box", "status"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15).returncode == 0
-    return subprocess.run(["systemctl", "is-active", "--quiet", "sing-box"], timeout=15).returncode == 0
+        return subprocess.run(["rc-service", "sing-box", "restart"], capture_output=True, text=True, timeout=timeout)
+    return subprocess.run(["systemctl", "restart", "sing-box"], capture_output=True, text=True, timeout=timeout)
+
+def _svc_start_singbox(timeout=30):
+    if USER_MODE:
+        return subprocess.run(["systemctl", "--user", "start", "sing-box"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout)
+    if os.path.exists("/etc/alpine-release"):
+        return subprocess.run(["rc-service", "sing-box", "start"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout)
+    return subprocess.run(["systemctl", "start", "sing-box"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout)
+
+def _svc_singbox_active(timeout=15):
+    if USER_MODE:
+        return subprocess.run(["systemctl", "--user", "is-active", "--quiet", "sing-box"], timeout=timeout).returncode == 0
+    if os.path.exists("/etc/alpine-release"):
+        return subprocess.run(["rc-service", "sing-box", "status"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout).returncode == 0
+    return subprocess.run(["systemctl", "is-active", "--quiet", "sing-box"], timeout=timeout).returncode == 0
+
+def _restart_and_wait_singbox():
+    """重启 sing-box 并确认健康；失败返回 False（上层据此回滚配置/二进制）"""
+    try:
+        restarted = _svc_restart_singbox()
+        healthy = restarted.returncode == 0 and _svc_singbox_active()
+    except Exception:
+        return False
+    if not healthy:
+        time.sleep(2)
+        healthy = _svc_singbox_active()
+    return healthy
+
+def _singbox_service_healthy():
+    return _svc_singbox_active()
 
 _warp_exit_ip = ""
 
@@ -375,7 +413,7 @@ def check_for_update():
             for target, backup in reversed(replaced):
                 if os.path.exists(backup): shutil.copy2(backup, target)
             raise
-        _write_json_state("/opt/kui/.update-pending", {"updated_at": int(time.time()), "deadline_at": int(time.time()) + 120, "files": [target for _, target in changed]})
+        _write_json_state(os.path.join(_KUI_DIR, ".update-pending"), {"updated_at": int(time.time()), "deadline_at": int(time.time()) + 120, "files": [target for _, target in changed]})
         print("[agent] components updated, restarting", flush=True)
         os.execv(sys.executable, [sys.executable, os.path.abspath(__file__)])
     except Exception as error:
@@ -386,6 +424,125 @@ def check_for_update():
         except Exception:
             pass
     return False
+
+# ==============================================
+# sing-box 内核在线升级
+# 面板只下发「版本 + 各构建 SHA256」（HMAC 校验的 core-manifest），
+# Agent 自行从 GitHub 官方 release 下载，零 CF 流量中转。
+# 流程：下载 → SHA256 → 新二进制 check 干跑 → .last-good 备份 →
+#       原子替换 → setcap（如可用）→ 重启 → 健康检查，失败自动回滚旧二进制。
+# ==============================================
+
+def _core_build_suffix():
+    machine = platform.machine() or ""
+    arch = {"x86_64": "amd64", "aarch64": "arm64"}.get(machine)
+    if not arch: raise RuntimeError(f"unsupported CPU architecture: {machine}")
+    libc = "musl" if os.path.exists("/etc/alpine-release") else "glibc"
+    return f"linux-{arch}-{libc}"
+
+def fetch_core_manifest():
+    url = f"{BASE_URL}/api/agent_update?ip={urllib.parse.quote(VPS_IP, safe='')}&component=core-manifest"
+    request = urllib.request.Request(url, headers=HEADERS)
+    with urllib.request.urlopen(request, timeout=20) as response:
+        body = response.read(65536 + 1)
+        expected_hash = response.headers.get("X-Core-SHA256", "").lower()
+        supplied_mac = response.headers.get("X-Core-MAC", "").lower()
+    if not body or len(body) > 65536 or not re.fullmatch(r"[0-9a-f]{64}", expected_hash):
+        raise ValueError("core manifest response invalid")
+    if hashlib.sha256(body).hexdigest() != expected_hash:
+        raise ValueError("core manifest checksum mismatch")
+    expected_mac = hmac.new(TOKEN.encode(), f"v1\ncore\n{expected_hash}\n".encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(supplied_mac, expected_mac):
+        raise ValueError("core manifest MAC mismatch")
+    release = json.loads(body.decode())
+    if not release.get("version") or not isinstance(release.get("files"), dict):
+        raise ValueError("core manifest malformed")
+    return release
+
+def get_installed_core_version():
+    try:
+        with open(CORE_VERSION_FILE, "r") as f: return f.read().strip()
+    except Exception:
+        return ""
+
+def get_running_core_version():
+    try:
+        out = subprocess.run([CORE_BINARY, "version"], capture_output=True, text=True, timeout=10).stdout
+        match = re.search(r"version\s+(v?[0-9][^\s]+)", out)
+        return match.group(1).lstrip("v") if match else ""
+    except Exception:
+        return ""
+
+def update_core(force=False):
+    """返回 (status, info)：status ∈ {"up-to-date", "updated", "failed"}"""
+    release = fetch_core_manifest()
+    version = str(release["version"]).lstrip("v")
+    suffix = _core_build_suffix()
+    # files 留空 = 宽松校验模式（3x-ui 同款信任模型：HTTPS 下载 +
+    # 二进制自报版本比对 + 配置干跑）；提供 SHA256 则走硬校验
+    expected_sha = str((release.get("files") or {}).get(suffix) or "").lower()
+    strict_hash = bool(re.fullmatch(r"[0-9a-f]{64}", expected_sha))
+    current = get_installed_core_version() or get_running_core_version()
+    if current == version and not force and os.path.exists(CORE_BINARY):
+        if not os.path.exists(CORE_VERSION_FILE):
+            try:
+                with open(CORE_VERSION_FILE, "w") as f: f.write(version)
+            except OSError: pass
+        return ("up-to-date", version)
+    workdir = tempfile.mkdtemp(prefix="kui-core-", dir=_KUI_DIR)
+    try:
+        archive_path = os.path.join(workdir, "core.tar.gz")
+        core_url = f"https://github.com/SagerNet/sing-box/releases/download/v{version}/sing-box-{version}-{suffix}.tar.gz"
+        request = urllib.request.Request(core_url, headers={"User-Agent": HEADERS["User-Agent"]})
+        with urllib.request.urlopen(request, timeout=120) as response, open(archive_path, "wb") as out:
+            shutil.copyfileobj(response, out, 1024 * 256)
+        if strict_hash and hashlib.sha256(open(archive_path, "rb").read()).hexdigest() != expected_sha:
+            raise RuntimeError("new core binary SHA256 mismatch")
+        with tarfile.open(archive_path, "r:gz") as archive:
+            member = next((m for m in archive.getmembers() if m.isfile() and m.name.endswith("/sing-box")), None)
+            if not member: raise RuntimeError("sing-box binary not found in release archive")
+            member.name = os.path.basename(member.name)
+            archive.extract(member, workdir)
+        new_bin = os.path.join(workdir, "sing-box")
+        os.chmod(new_bin, 0o755)
+        # 二进制自报版本必须与清单一致（防下载错文件/被替换为异版二进制）
+        reported = ""
+        try:
+            out = subprocess.run([new_bin, "version"], capture_output=True, text=True, timeout=15).stdout
+            match = re.search(r"version\s+(v?[0-9][^\s]+)", out)
+            reported = match.group(1).lstrip("v") if match else ""
+        except Exception: pass
+        if reported != version:
+            raise RuntimeError(f"staged binary reports {reported or 'unknown'}, expected {version}")
+        if os.path.exists(SINGBOX_CONF_PATH):
+            checked = subprocess.run([new_bin, "check", "-c", SINGBOX_CONF_PATH], capture_output=True, text=True, timeout=30)
+            if checked.returncode != 0:
+                raise RuntimeError(f"new core rejected current config: {checked.stderr.strip()[-300:]}")
+        backup = CORE_BINARY + ".last-good"
+        if os.path.exists(CORE_BINARY): shutil.copy2(CORE_BINARY, backup)
+        staged = CORE_BINARY + ".new"
+        shutil.copy2(new_bin, staged); os.chmod(staged, 0o755)
+        os.replace(staged, CORE_BINARY)
+        # 特权端口（<1024）需要；无 root/无 libcap 时失败不影响普通高位端口
+        subprocess.run(["setcap", "cap_net_bind_service+ep", CORE_BINARY], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+        if _restart_and_wait_singbox():
+            try:
+                with open(CORE_VERSION_FILE, "w") as f: f.write(version)
+            except OSError: pass
+            return ("updated", version)
+        # 健康检查失败 → 回滚旧二进制并重启
+        rollback_error = ""
+        try:
+            if os.path.exists(backup):
+                os.replace(backup, CORE_BINARY)
+                _svc_restart_singbox(timeout=30)
+            else:
+                raise RuntimeError("no previous core backup to roll back to")
+        except Exception as rollback_exc:
+            rollback_error = str(rollback_exc)
+        raise RuntimeError(f"core update failed health check; rollback: {rollback_error or 'done'}")
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
 
 # Dashboard viewers receive five-second updates. While nobody is connected,
 # Durable Objects switch routine metric snapshots to a lower rate.
@@ -676,7 +833,8 @@ def get_system_status(current_interval):
     return stats
 
 def ensure_cloudflared():
-    target = "/usr/local/bin/cloudflared"
+    # 用户级模式装入 KUI 目录，避免写系统路径；root 模式保持 /usr/local/bin
+    target = os.path.join(_KUI_DIR, "cloudflared") if USER_MODE else "/usr/local/bin/cloudflared"
     asset = CLOUDFLARED_ASSETS.get(platform.machine().lower())
     if not asset:
         return False
@@ -684,7 +842,10 @@ def ensure_cloudflared():
     if os.path.isfile(target):
         with open(target, "rb") as binary:
             if hashlib.sha256(binary.read()).hexdigest() == expected: return True
-    fd, tmp_path = tempfile.mkstemp(prefix="cloudflared-", dir="/usr/local/bin")
+    try:
+        fd, tmp_path = tempfile.mkstemp(prefix="cloudflared-", dir=os.path.dirname(target))
+    except OSError:
+        return False
     os.close(fd)
     try:
         result = subprocess.run(["curl", "-fL", "--retry", "3", "--max-filesize", "60000000", "-o", tmp_path, f"https://github.com/cloudflare/cloudflared/releases/download/{CLOUDFLARED_VERSION}/cloudflared-linux-{arch}"], timeout=120)
@@ -723,8 +884,8 @@ def process_argo_nodes(configs):
         if port not in argo_tunnels:
             if not ensure_cloudflared():
                 continue
-            cmd = ["/usr/local/bin/cloudflared", "tunnel", "--edge-ip-version", "auto", "--no-autoupdate", "--url", f"http://[::1]:{port}"]
-            log_path = f"/opt/kui/argo_{port}.log"
+            cmd = [os.path.join(_KUI_DIR, "cloudflared") if USER_MODE else "/usr/local/bin/cloudflared", "tunnel", "--edge-ip-version", "auto", "--no-autoupdate", "--url", f"http://[::1]:{port}"]
+            log_path = os.path.join(_KUI_DIR, f"argo_{port}.log")
             log_file = open(log_path, "w+")
             p = subprocess.Popen(cmd, stderr=log_file, stdout=subprocess.DEVNULL, text=True)
             url = None; start_t = time.time()
@@ -808,11 +969,11 @@ def build_singbox_config(nodes, proxy_cfg=None, peers=None, mesh=None, socks5_ou
         clean_uuid = node.get('uuid', '').replace('-', '')
         
         if proto in ["Hysteria2", "TUIC", "Trojan", "VLESS-WS-TLS", "AnyTLS", "Naive"]:
-            cert_path, key_path = f"/opt/kui/cert_{node['id']}.pem", f"/opt/kui/key_{node['id']}.pem"
+            cert_path, key_path = os.path.join(_KUI_DIR, f"cert_{node['id']}.pem"), os.path.join(_KUI_DIR, f"key_{node['id']}.pem")
             active_certs.extend([f"cert_{node['id']}.pem", f"key_{node['id']}.pem"])
             if not os.path.exists(cert_path):
                 parts = sni.split('.'); cn = f"{parts[-2]}.{parts[-1]}" if len(parts) >= 2 else sni
-                conf_path = f"/opt/kui/cert_{node['id']}.conf"
+                conf_path = os.path.join(_KUI_DIR, f"cert_{node['id']}.conf")
                 with open(conf_path, "w") as f: f.write(f"[req]\ndistinguished_name = req_distinguished_name\nx509_extensions = v3_req\nprompt = no\n[req_distinguished_name]\nCN = {cn}\n[v3_req]\nsubjectAltName = @alt_names\n[alt_names]\nDNS = {sni}\n")
                 subprocess.run(["openssl", "ecparam", "-genkey", "-name", "prime256v1", "-out", key_path], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 subprocess.run(["openssl", "req", "-new", "-x509", "-days", "36500", "-key", key_path, "-out", cert_path, "-config", conf_path, "-extensions", "v3_req"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -1022,7 +1183,7 @@ def build_singbox_config(nodes, proxy_cfg=None, peers=None, mesh=None, socks5_ou
         temp_config = SINGBOX_CONF_PATH + ".tmp"
         with open(temp_config, "w") as f: f.write(new_config_str)
         os.chmod(temp_config, 0o600)
-        sing_box = shutil.which("sing-box")
+        sing_box = shutil.which("sing-box") or (CORE_BINARY if os.path.exists(CORE_BINARY) else None)
         if not sing_box:
             os.remove(temp_config)
             raise RuntimeError("sing-box binary not found")
@@ -1036,35 +1197,26 @@ def build_singbox_config(nodes, proxy_cfg=None, peers=None, mesh=None, socks5_ou
             os.chmod(backup_config + ".tmp", 0o600)
             os.replace(backup_config + ".tmp", backup_config)
         os.replace(temp_config, SINGBOX_CONF_PATH)
-        if os.path.exists("/sbin/openrc-run") or os.path.exists("/etc/alpine-release"):
-            restarted = subprocess.run(["rc-service", "sing-box", "restart"], capture_output=True, text=True, timeout=30)
-            healthy = restarted.returncode == 0 and subprocess.run(["rc-service", "sing-box", "status"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15).returncode == 0
-        else:
-            restarted = subprocess.run(["systemctl", "restart", "sing-box"], capture_output=True, text=True, timeout=30)
-            healthy = restarted.returncode == 0 and subprocess.run(["systemctl", "is-active", "--quiet", "sing-box"], timeout=15).returncode == 0
+        healthy = _restart_and_wait_singbox()
         if not healthy:
             rollback_healthy = False
             if old_config_str:
                 with open(SINGBOX_CONF_PATH + ".rollback", "w") as rollback: rollback.write(old_config_str)
                 os.chmod(SINGBOX_CONF_PATH + ".rollback", 0o600)
                 os.replace(SINGBOX_CONF_PATH + ".rollback", SINGBOX_CONF_PATH)
-                if os.path.exists("/etc/alpine-release"): subprocess.run(["rc-service", "sing-box", "restart"], timeout=30)
-                else: subprocess.run(["systemctl", "restart", "sing-box"], timeout=30)
+                _svc_restart_singbox(timeout=30)
                 rollback_healthy = _singbox_service_healthy()
             raise RuntimeError(f"sing-box restart failed; rollback_healthy={str(rollback_healthy).lower()}")
-    elif os.path.exists("/sbin/openrc-run") or os.path.exists("/etc/alpine-release"):
-        subprocess.run(["rc-service", "sing-box", "start"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
-        if not _singbox_service_healthy(): raise RuntimeError("sing-box is not healthy after start")
     else:
-        subprocess.run(["systemctl", "start", "sing-box"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+        _svc_start_singbox()
         if not _singbox_service_healthy(): raise RuntimeError("sing-box is not healthy after start")
     if socks5_outbound and socks5_outbound.get("source") == "residential": _verify_residential_exit(socks5_outbound)
     elif socks5_outbound and socks5_outbound.get("source") == "manual": _verify_socks5_exit()
     elif warp_mode != "off": _verify_warp_exit(warp_mode)
     else: _verify_native_exit()
-    for filename in os.listdir("/opt/kui/"):
+    for filename in os.listdir(_KUI_DIR):
         if (filename.startswith("cert_") or filename.startswith("key_")) and filename.endswith(".pem") and filename not in active_certs:
-            try: os.remove(os.path.join("/opt/kui/", filename))
+            try: os.remove(os.path.join(_KUI_DIR, filename))
             except OSError: pass
 
 def report_status(current_nodes, argo_urls, force_http=False, allow_http=True):
@@ -1389,12 +1541,30 @@ if __name__ == "__main__":
             heartbeat_wakeup.clear()
 
     time.sleep(2)
+
+    # CLI 模式：内核手动升级 / 状态查询（供 kui-mgmt.sh 调用），执行后退出
+    if len(sys.argv) > 1:
+        cli_action = sys.argv[1]
+        if cli_action == "--update-core":
+            try:
+                status, info = update_core(force=("--force" in sys.argv))
+                print(f"[core] {status}: {info}", flush=True)
+                sys.exit(0 if status != "failed" else 2)
+            except Exception as error:
+                print(f"[core] update failed: {error}", flush=True)
+                sys.exit(2)
+        if cli_action == "--core-status":
+            print(json.dumps({"running": get_running_core_version(), "installed": get_installed_core_version(), "binary": CORE_BINARY, "config": SINGBOX_CONF_PATH, "user_mode": USER_MODE}))
+            sys.exit(0)
+        print(f"Unknown option: {cli_action} (supported: --update-core [--force] | --core-status)", flush=True)
+        sys.exit(1)
+
     initial_nodes = fetch_and_apply_configs()
-    if os.path.exists("/opt/kui/.update-pending"):
+    if os.path.exists(os.path.join(_KUI_DIR, ".update-pending")):
         if initial_nodes is None or not _singbox_service_healthy() or not report_status(list(initial_nodes), [], force_http=True):
             print("[agent] updated version failed readiness checks", flush=True)
             raise SystemExit(1)
-        try: os.remove("/opt/kui/.update-pending")
+        try: os.remove(os.path.join(_KUI_DIR, ".update-pending"))
         except FileNotFoundError: pass
     if initial_nodes is not None: heartbeat_state["nodes"] = initial_nodes
     threading.Thread(target=heartbeat_loop, name="kui-heartbeat", daemon=True).start()
@@ -1409,6 +1579,14 @@ if __name__ == "__main__":
         loop_started = time.monotonic()
         try:
             check_for_update()
+            # 内核巡检：跟随面板 core-manifest，每轮主循环检查一次（自身有版本比对，无变化零开销）；
+            # KUI_DISABLE_AUTO_UPDATE=1 或 KUI_AUTO_CORE=0 可关闭
+            if os.environ.get("KUI_AUTO_CORE", "1") != "0":
+                try:
+                    core_status, core_info = update_core()
+                    if core_status == "updated": print(f"[agent] sing-box core updated to {core_info}", flush=True)
+                except Exception as core_error:
+                    print(f"[agent] core update check failed: {core_error}", flush=True)
             fetched_nodes = fetch_and_apply_configs()
             if fetched_nodes is not None: heartbeat_state["nodes"] = fetched_nodes
             heartbeat_state["argo_urls"] = process_argo_nodes(heartbeat_state["nodes"])
